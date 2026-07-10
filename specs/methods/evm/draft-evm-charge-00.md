@@ -72,6 +72,11 @@ informative:
     target: https://github.com/Uniswap/permit2
     author:
       - org: Uniswap Labs
+  x402 Exact EVM:
+    title: "x402 Exact EVM"
+    target: https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_evm.md
+    author:
+      - org: x402 Foundation
 ---
 
 --- abstract
@@ -82,9 +87,11 @@ method in the Payment HTTP Authentication Scheme
 exchange one-time ERC-20 token transfers on any EVM-compatible
 blockchain.
 
-Four credential types are supported: `type="permit2"`
+Five credential types are supported: `type="permit2"`
 (RECOMMENDED), where the client signs an off-chain Permit2
 authorization and the server submits the transfer;
+`type="permit2-x402"`, where the client signs an x402-compatible
+Permit2 authorization that can be settled by an x402 facilitator;
 `type="authorization"` (opt-in for EIP-3009 tokens), where
 the client signs an off-chain transfer authorization and
 the server submits it directly to the token contract;
@@ -140,7 +147,7 @@ splits or server-paid fees. Servers SHOULD prefer
 
 ## Credential Types
 
-This specification defines four credential types:
+This specification defines five credential types:
 
 - **`type="permit2"` (RECOMMENDED)**: The client signs an
   off-chain EIP-712 Permit2 authorization. The server constructs
@@ -152,6 +159,16 @@ This specification defines four credential types:
   - Split payments are atomic via batch transfers
   - No nonce management burden on the client
   - `externalId` is cryptographically bound via witness data
+
+- **`type="permit2-x402"`**: Similar to `type="permit2"`,
+  but the transaction is settled by an x402 facilitator
+  instead of the MPP server itself. The client signs an
+  off-chain Permit2 authorization with the canonical
+  `x402ExactPermit2Proxy` as spender and the witness structure
+  defined by x402 Exact EVM. The MPP server then adapts the
+  credential to an x402 v2 payment payload and submits it to the
+  x402 facilitator for verification and settlement. This type
+  supports a single transfer only.
 
 - **`type="authorization"`**: The client signs an
   off-chain EIP-3009 {{EIP-3009}} `transferWithAuthorization`
@@ -299,14 +316,16 @@ any particular set of chains.
 Servers MAY indicate accepted credential types via the
 `credentialTypes` field in `methodDetails`:
 
-Valid values: `"permit2"`, `"authorization"`, `"transaction"`,
-`"hash"`.
+Valid values: `"permit2"`, `"permit2-x402"`, `"authorization"`,
+`"transaction"`, `"hash"`.
 
 If omitted, servers MUST accept `"transaction"` and SHOULD
 accept `"hash"`. Servers that support Permit2 SHOULD include
 `"permit2"` as the first entry to indicate preference.
 Servers MUST only include `"authorization"` when the
 `currency` token is known to implement EIP-3009.
+Servers MUST NOT include `"permit2-x402"` when the request
+contains `splits`.
 Clients SHOULD use the first type in the list that they
 support.
 
@@ -320,8 +339,8 @@ Splits REQUIRE `type="permit2"` credentials. The Permit2
 batch transfer mechanism ensures all transfers (primary +
 splits) execute atomically in a single on-chain transaction.
 Servers MUST reject split requests fulfilled with
-`type="transaction"`, `type="authorization"`, or
-`type="hash"` credentials.
+`type="permit2-x402"`, `type="transaction"`,
+`type="authorization"`, or `type="hash"` credentials.
 
 Each entry in the `splits` array is a JSON object:
 
@@ -597,6 +616,248 @@ to the platform — atomically, in a single transaction. The
 client signs one EIP-712 message covering both transfers.
 
 
+## x402-Compatible Permit2 Payload (type="permit2-x402") {#permit2-x402-payload}
+
+Similar to `type="permit2"`, but the transaction is settled by
+an x402 facilitator instead of the MPP server itself. The client
+signs an off-chain Permit2 authorization with the canonical
+`x402ExactPermit2Proxy` as spender and the witness structure defined
+by x402 Exact EVM {{x402 Exact EVM}}. The MPP server then adapts the
+credential to an x402 v2 payment payload and submits it to the x402
+facilitator for verification and settlement.
+
+This type supports a single transfer only.
+
+This type retains the same `permit`, `witness`, and `signature`
+fields as `type="permit2"`. It omits `transferDetails` because the
+canonical `x402ExactPermit2Proxy` derives the transfer recipient
+and amount from `witness.to` and `permit.permitted[0].amount`. The
+other differences are the x402 witness format, the `from` field
+required by x402, the canonical `x402ExactPermit2Proxy` as spender,
+and the restriction to a single transfer.
+
+This type requires the canonical Permit2 contract and an x402
+facilitator that supports the Exact EVM Permit2 transfer method.
+
+The canonical `x402ExactPermit2Proxy` contract address for this
+credential type is:
+
+~~~
+0x402085c248EeA27D92E8b30b2C58ed07f9E20001
+~~~
+
+The following table summarizes the differences from
+`type="permit2"`:
+
+| Aspect | `permit2` | `permit2-x402` |
+|--------|-----------|----------------|
+| Settlement | MPP server calls Permit2 | x402 facilitator calls `x402ExactPermit2Proxy` |
+| EIP-712 spender | `recipient` (server address) | Canonical `x402ExactPermit2Proxy` |
+| Additional payer field | None | `from` (required) |
+| Witness | `PaymentWitness { challengeHash, externalId }` | `Witness { to, validAfter }` |
+| Challenge binding | `witness.challengeHash` | `permit.nonce` |
+| Transfer details | Supplied in credential | Derived by proxy |
+| Splits | Supported | Not supported |
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `type` | string | REQUIRED | `"permit2-x402"` |
+| `from`* | string | REQUIRED | Address that signed the Permit2 authorization (payer) |
+| `permit` | object | REQUIRED | Permit2 permit data |
+| `witness`* | object | REQUIRED | x402 Exact EVM witness data |
+| `signature` | string | REQUIRED | EIP-712 signature (`0x`-prefixed) |
+
+\* Differs from `type="permit2"`: `from` is added, and `witness`
+uses the x402 Exact EVM format.
+
+### Permit Object
+
+The `permit` object contains:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `permitted` | array | Array containing exactly one `{ token, amount }` object |
+| `nonce` | string | Permit2 `uint256` nonce; MUST be set to `uint256(challengeHash)` (see below) |
+| `deadline` | string | Unix timestamp (stringified integer) |
+
+The `permitted` array MUST contain exactly one entry.
+
+### Challenge Binding
+
+The Permit2 `nonce` field is an unordered `uint256` value. This
+specification requires `permit.nonce` to be set to the `uint256`
+value of `challengeHash`:
+
+~~~
+challengeHash = keccak256(abi.encodePacked(
+    challenge.id,
+    challenge.realm
+))
+
+nonce = uint256(challengeHash)
+~~~
+
+This differs from `type="permit2"`. For `type="permit2"`,
+challenge binding is provided by
+`PaymentWitness { challengeHash, externalId }`.
+
+For `type="permit2-x402"`, the single Permit2 witness slot is
+occupied by the x402 Exact EVM `Witness { to, validAfter }`.
+Challenge binding is therefore achieved through the signed
+Permit2 nonce, similar to how the nonce is used by
+`type="authorization"`.
+
+Permit2 consumes the nonce on-chain. A consumed nonce cannot be
+used again, providing replay protection at the contract level.
+
+### Witness Data
+
+The witness object MUST use the x402 Exact EVM witness format:
+
+~~~solidity
+struct Witness {
+    address to;
+    uint256 validAfter;
+}
+~~~
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `to` | string | Recipient address |
+| `validAfter` | string | Unix timestamp before which the authorization is not valid |
+
+### EIP-712 Signing
+
+The EIP-712 domain MUST use:
+
+- `name`: `"Permit2"`
+- `chainId`: the challenge `methodDetails.chainId`
+- `verifyingContract`: the canonical Permit2 address
+
+The witness type string MUST be:
+
+~~~
+"Witness witness)TokenPermissions(address token,uint256 amount)Witness(address to,uint256 validAfter)"
+~~~
+
+The primary type MUST be `PermitWitnessTransferFrom`. The signed
+message MUST contain:
+
+- `permitted`: `permit.permitted[0]`
+- `spender`: the canonical `x402ExactPermit2Proxy` address
+- `nonce`: `permit.nonce`
+- `deadline`: `permit.deadline`
+- `witness`: the `witness` object
+
+### x402 Facilitator Adaptation {#permit2-x402-adaptation}
+
+The server MUST construct the following x402 `PaymentRequirements`
+from the verified MPP challenge:
+
+~~~json
+{
+  "scheme": "exact",
+  "network": "eip155:<chainId>",
+  "amount": "<amount>",
+  "asset": "<currency>",
+  "payTo": "<recipient>",
+  "maxTimeoutSeconds": 60,
+  "extra": {
+    "assetTransferMethod": "permit2"
+  }
+}
+~~~
+
+The `accepted` field in the x402 `PaymentPayload` MUST be identical
+to this `PaymentRequirements` object. The server MUST adapt the
+credential to the following x402 v2 `PaymentPayload` without changing
+any signed value:
+
+~~~json
+{
+  "x402Version": 2,
+  "accepted": {
+    "scheme": "exact",
+    "network": "eip155:<chainId>",
+    "amount": "<amount>",
+    "asset": "<currency>",
+    "payTo": "<recipient>",
+    "maxTimeoutSeconds": 60,
+    "extra": {
+      "assetTransferMethod": "permit2"
+    }
+  },
+  "payload": {
+    "signature": "<signature>",
+    "permit2Authorization": {
+      "from": "<from>",
+      "permitted": {
+        "token": "<permit.permitted[0].token>",
+        "amount": "<permit.permitted[0].amount>"
+      },
+      "spender": "0x402085c248EeA27D92E8b30b2C58ed07f9E20001",
+      "nonce": "<permit.nonce>",
+      "deadline": "<permit.deadline>",
+      "witness": {
+        "to": "<witness.to>",
+        "validAfter": "<witness.validAfter>"
+      }
+    }
+  }
+}
+~~~
+
+The server MUST map `permit.permitted[0]` to
+`permit2Authorization.permitted` without modifying its `token` or
+`amount`. The server MUST set
+`permit2Authorization.spender` to the canonical
+`x402ExactPermit2Proxy` address. The server MUST supply the same
+`PaymentRequirements` object to the facilitator for both verification
+and settlement.
+
+### Constraints
+
+- Splits are NOT supported. Servers MUST reject
+  `type="permit2-x402"` credentials when the challenge includes
+  `splits`.
+- `methodDetails.permit2Address` MUST be the canonical Permit2
+  address.
+
+### Example
+
+~~~json
+{
+  "challenge": {
+    "id": "aB3cDeF4gHiJkLmN",
+    "realm": "api.example.com",
+    "method": "evm",
+    "intent": "charge",
+    "request": "eyJ...",
+    "expires": "2026-04-01T12:05:00Z"
+  },
+  "payload": {
+    "type": "permit2-x402",
+    "from": "0x1234567890abcdef1234567890abcdef12345678",
+    "permit": {
+      "permitted": [
+        {
+          "token": "0xFAfDdbb3FC7688494971a79cc65DCa3EF82079E7",
+          "amount": "1000000000000000000"
+        }
+      ],
+      "nonce": "62246426272978694618477054612398572358873015264067434186925942103601245530141",
+      "deadline": "1775045100"
+    },
+    "witness": {
+      "to": "0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00",
+      "validAfter": "0"
+    },
+    "signature": "0x..."
+  },
+  "source": "did:pkh:eip155:4326:0x1234567890abcdef1234567890abcdef12345678"
+}
+~~~
+
 ## Authorization Payload (type="authorization") {#authorization-payload}
 
 Opt-in credential type for tokens that implement EIP-3009
@@ -775,15 +1036,16 @@ type — no explicit field is needed:
 | Credential Type | Who Pays Gas | Mechanism |
 |----------------|-------------|-----------|
 | `permit2` | Server | Client signs off-chain; server constructs and submits tx |
+| `permit2-x402` | Facilitator | Client signs off-chain; x402 facilitator submits tx |
 | `authorization` | Server | Client signs off-chain; server submits to token contract |
 | `transaction` | Client | Client signs a full transaction with gas parameters |
 | `hash` | Client | Client broadcasts the transaction themselves |
 
-For `type="permit2"` and `type="authorization"`, the client
-signs only an off-chain message — they never submit a
-transaction and therefore cannot pay gas. The server MUST
-maintain sufficient native token balance to cover gas costs
-for these credential types.
+For `type="permit2"`, `type="permit2-x402"`, and
+`type="authorization"`, the client signs only an off-chain
+message — they never submit a transaction and therefore cannot
+pay gas. The submitting server or facilitator MUST maintain
+sufficient native token balance to cover gas costs.
 
 For `type="transaction"` and `type="hash"`, the client is
 responsible for gas. The server broadcasts or verifies the
@@ -795,8 +1057,8 @@ Upon receiving a request with a credential, the server MUST:
 
 1. Decode the base64url credential and parse the JSON.
 2. Verify that `payload.type` is present and is one of
-   `"permit2"`, `"authorization"`, `"transaction"`, or
-   `"hash"`.
+   `"permit2"`, `"permit2-x402"`, `"authorization"`,
+   `"transaction"`, or `"hash"`.
 3. Look up the stored challenge using `credential.challenge.id`.
    If no matching challenge is found, reject the request.
 4. Verify that all fields in `credential.challenge` exactly
@@ -806,6 +1068,7 @@ Upon receiving a request with a credential, the server MUST:
    supports atomic batch transfers for splits.)
 6. Proceed with type-specific verification:
    - For `type="permit2"`: see {{permit2-verification}}.
+   - For `type="permit2-x402"`: see {{permit2-x402-verification}}.
    - For `type="authorization"`: see {{authorization-verification}}.
    - For `type="transaction"`: see {{transaction-verification}}.
    - For `type="hash"`: see {{hash-verification}}.
@@ -844,6 +1107,34 @@ After verification:
 
 Servers SHOULD simulate the transaction via `eth_call` before
 submitting to detect failures without spending gas.
+
+
+## x402-Compatible Permit2 Verification {#permit2-x402-verification}
+
+Before submitting to an x402 facilitator, servers MUST verify:
+
+1. The challenge does not include `splits`
+2. `methodDetails.permit2Address` is the canonical Permit2 address
+3. The EIP-712 signature is valid for `payload.from` over the
+   reconstructed signed message, which uses the canonical
+   `x402ExactPermit2Proxy` address as `spender`
+4. `permit.permitted` contains exactly one entry
+5. `permit.permitted[0].token` matches `currency`
+6. `permit.permitted[0].amount` matches `amount`
+7. `permit.nonce` matches the expected `challengeHash` interpreted
+   as a `uint256`
+8. `permit.deadline` has not passed and is not later than the
+   challenge `expires` time
+9. `witness.to` matches `recipient`
+10. `witness.validAfter` has passed
+11. If `source` is present, the EVM address identified by `source`
+    matches `payload.from`
+
+After these checks, the server MUST adapt the credential according
+to {{permit2-x402-adaptation}} and submit the adapted payment payload
+and payment requirements to the x402 facilitator for verification.
+The server MUST reject the credential unless the facilitator reports
+the adapted payment payload as valid.
 
 
 ## Authorization Verification {#authorization-verification}
@@ -936,6 +1227,40 @@ For single transfers, the server calls
 server calls `permitBatchWitnessTransferFrom()`, executing the
 primary transfer and all splits atomically in a single
 transaction.
+
+## x402-Compatible Permit2 Settlement
+
+~~~
+Client                  Server             Facilitator       EVM Chain
+  |                        |                    |                 |
+  | (1) Authorization:     |                    |                 |
+  |     Payment <cred>     |                    |                 |
+  |  (Permit2 signature)   |                    |                 |
+  |----------------------->|                    |                 |
+  |                        | (2) Adapt to x402  |                 |
+  |                        | (3) Verify         |                 |
+  |                        |------------------->|                 |
+  |                        |<-------------------|                 |
+  |                        | (4) Settle         |                 |
+  |                        |------------------->|                 |
+  |                        |                    | (5) Submit tx   |
+  |                        |                    |---------------->|
+  |                        |                    | (6) Receipt     |
+  |                        |                    |<----------------|
+  |                        | (7) Result         |                 |
+  |                        |<-------------------|                 |
+  | (8) 200 OK + Receipt   |                    |                 |
+  |<-----------------------|                    |                 |
+~~~
+
+The server adapts the credential according to
+{{permit2-x402-adaptation}} and sends the resulting x402 payment
+payload and payment requirements to the facilitator. The same
+adapted values MUST be used for verification and settlement.
+
+The facilitator submits the payment through the x402 Exact EVM
+Permit2 proxy and returns the settlement transaction hash. The
+server uses that transaction hash as the receipt `reference`.
 
 ## Authorization Settlement
 
@@ -1045,6 +1370,9 @@ The replay prevention token depends on the credential type:
 - **`type="permit2"`**: The combination of signer address
   and Permit2 nonce serves as the replay token. The nonce
   is consumed on-chain by the Permit2 contract.
+- **`type="permit2-x402"`**: The combination of `from` address
+  and Permit2 nonce serves as the replay token. The nonce
+  is consumed on-chain by the Permit2 contract.
 - **`type="authorization"`**: The combination of signer
   address and EIP-3009 nonce serves as the replay token.
   The nonce is consumed on-chain by the token contract
@@ -1121,24 +1449,26 @@ matching the challenge terms exists on-chain, but cannot
 prove the payment was created for a specific challenge
 instance.
 
-By contrast, `type="permit2"` and `type="authorization"`
-credentials include a `challengeHash` — in the EIP-712
-witness data (Permit2) or as the on-chain nonce (EIP-3009)
-— cryptographically binding the signature to the specific
-challenge `id` and `realm`. This prevents signature reuse
-across challenges, even if payment parameters are identical.
-This is a key reason off-chain signature types are preferred.
+By contrast, `type="permit2"`, `type="permit2-x402"`, and
+`type="authorization"` credentials include a `challengeHash` —
+in the EIP-712 witness data (`permit2`), as the Permit2 nonce
+(`permit2-x402`), or as the on-chain nonce (`authorization`) —
+cryptographically binding the signature to the specific challenge
+`id` and `realm`. This prevents signature reuse across challenges,
+even if payment parameters are identical. This is a key reason
+off-chain signature types are preferred.
 
 Servers MAY mitigate this by:
 
 - Requiring unique `externalId` values per challenge
-- Preferring `type="permit2"` or `type="transaction"` in
-  `credentialTypes`
+- Preferring `type="permit2"`, `type="permit2-x402"`, or
+  `type="transaction"` in `credentialTypes`
 - Restricting `type="hash"` to low-value transactions
 
 ## Permit2-Specific Risks
 
-**Allowance Prerequisite**: Permit2 requires a one-time
+**Allowance Prerequisite**: `type="permit2"` and
+`type="permit2-x402"` require a one-time
 ERC-20 `approve()` to the Permit2 contract. Clients should
 understand they are granting approval to a third-party
 contract. The Permit2 contract is widely deployed and
@@ -1152,8 +1482,9 @@ handle nonce conflicts gracefully.
 
 ## Fee Payer Risks
 
-With `type="permit2"`, the server pays gas on every
-settlement. This creates financial risk:
+With `type="permit2"` and `type="permit2-x402"`, the submitting
+server or facilitator pays gas on every settlement. This creates
+financial risk:
 
 **Denial of Service**: Malicious clients could submit
 credentials that fail on-chain, causing the server to pay
